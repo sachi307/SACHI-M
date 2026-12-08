@@ -1,3 +1,18 @@
-"engines": {
-  "node": "20.x"
+{
+  "name": "sachi-m-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SACHI-M WhatsApp bot",
+  "main": "main.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node main.js"
+  },
+  "engines": {
+    "node": ">=20 <23"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.18",
+    "pino": "^9.6.0"
+  }
 }
