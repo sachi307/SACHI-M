@@ -4,230 +4,319 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
 } = require('@whiskeysockets/baileys');
-
 const pino = require('pino');
-const config = require('./config');
+const fs = require('fs');
 
-let starting = false;
+// Keep the original SACHI-M features. Read settings from environment so the
+// bot can still start even if the old config.js file is missing.
+const ownerNumber = String(process.env.OWNER_NUMBER || process.env.ownerNumber || '')
+  .replace(/\D/g, '');
+const config = {
+  ownerNumber,
+  ownerJid: ownerNumber ? `${ownerNumber}@s.whatsapp.net` : '',
+  prefix: process.env.PREFIX || process.env.prefix || '.',
+  antidelete: true,
+  antiedit: true,
+  authDir: process.env.AUTH_DIR || './session',
+};
+
+// Original message cache used by reaction-save, VV/OTO/SV, antidelete and antiedit.
+const msgCache = Object.create(null);
+const MAX_CACHE = 1000;
 let reconnectTimer = null;
+let isStarting = false;
 
-function getMessageText(message) {
-  if (!message) return '';
-
-  const m = message.ephemeralMessage?.message ||
-    message.viewOnceMessage?.message ||
-    message.viewOnceMessageV2?.message || message;
-
-  return m.conversation ||
-    m.extendedTextMessage?.text ||
-    m.imageMessage?.caption ||
-    m.videoMessage?.caption ||
-    m.documentMessage?.caption ||
-    m.buttonsResponseMessage?.selectedButtonId ||
-    m.listResponseMessage?.singleSelectReply?.selectedRowId || '';
+function digits(value) {
+  return String(value || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 }
 
-function normalizeNumber(value) {
-  return String(value || '').replace(/\D/g, '');
+function isOwner(sender) {
+  return Boolean(config.ownerNumber && digits(sender) === config.ownerNumber);
 }
 
-function isOwnerMessage(message) {
-  const remoteJid = message.key?.remoteJid || '';
-  const senderJid = message.key?.participant || remoteJid;
-
-  const senderNumber = normalizeNumber(
-    senderJid.split('@')[0].split(':')[0]
-  );
-
-  return Boolean(
-    config.ownerNumber &&
-    senderNumber === config.ownerNumber
-  );
+function getMessageContent(message) {
+  let content = message || {};
+  for (let i = 0; i < 4; i++) {
+    const next = content.ephemeralMessage?.message ||
+      content.viewOnceMessage?.message ||
+      content.viewOnceMessageV2?.message ||
+      content.viewOnceMessageV2Extension?.message;
+    if (!next) break;
+    content = next;
+  }
+  return content;
 }
 
-async function startBot() {
-  if (starting) return;
+function getText(message) {
+  const content = getMessageContent(message);
+  const key = Object.keys(content)[0];
+  const body = key ? content[key] : {};
+  return content.conversation ||
+    content.extendedTextMessage?.text ||
+    body?.caption || body?.text ||
+    content.imageMessage?.caption ||
+    content.videoMessage?.caption || '';
+}
 
-  starting = true;
+function getMediaType(message) {
+  const content = getMessageContent(message);
+  if (content.imageMessage) return 'image';
+  if (content.videoMessage) return 'video';
+  return null;
+}
+
+function rememberMessage(id, data) {
+  if (!id) return;
+  msgCache[id] = data;
+  const keys = Object.keys(msgCache);
+  if (keys.length > MAX_CACHE) {
+    for (const oldKey of keys.slice(0, keys.length - MAX_CACHE)) delete msgCache[oldKey];
+  }
+}
+
+async function sendSavedMedia(sock, jid, saved, caption) {
+  if (!saved?.mediaBuffer) return false;
+  if (saved.mediaType === 'video') {
+    await sock.sendMessage(jid, { video: saved.mediaBuffer, caption });
+  } else {
+    await sock.sendMessage(jid, { image: saved.mediaBuffer, caption });
+  }
+  return true;
+}
+
+async function start() {
+  if (isStarting) return;
+  isStarting = true;
 
   try {
-    const { state, saveCreds } =
-      await useMultiFileAuthState(config.authDir);
-
+    fs.mkdirSync(config.authDir, { recursive: true });
+    const { state, saveCreds } = await useMultiFileAuthState(config.authDir);
     const { version } = await fetchLatestBaileysVersion();
 
     const sock = makeWASocket({
       version,
-      logger: pino({ level: config.logLevel }),
+      logger: pino({ level: 'silent' }),
       auth: state,
-      browser: ['SACHI-M', 'Chrome', '1.0.0'],
+      browser: ['SACHI-M', 'Chrome', '1.0'],
       markOnlineOnConnect: false,
       syncFullHistory: false,
     });
 
-    sock.ev.on('creds.update', saveCreds);
-
-    if (!state.creds.registered && config.pairingNumber) {
-      setTimeout(async () => {
-        try {
-          const code = await sock.requestPairingCode(
-            config.pairingNumber
-          );
-
-          console.log('\n================================');
-          console.log('SACHI-M PAIRING CODE:', code);
-          console.log('WhatsApp > Linked Devices > Link with phone number');
-          console.log('================================\n');
-
-        } catch (error) {
-          console.error('Pairing code error:', error.message || error);
-        }
-      }, 2500);
-
-    } else if (!state.creds.registered) {
-      console.log(
-        'PAIRING_NUMBER is not set. Add your WhatsApp number to Railway Variables.'
-      );
+    if (!state.creds.registered) {
+      if (!config.ownerNumber) {
+        console.log('ERROR: Set OWNER_NUMBER in Railway Variables (country code included, digits only).');
+      } else {
+        setTimeout(async () => {
+          try {
+            const code = await sock.requestPairingCode(config.ownerNumber);
+            console.log('===========================');
+            console.log('SACHI-M PAIR CODE:', code);
+            console.log('WhatsApp > Linked Devices > Link with phone number');
+            console.log('===========================');
+          } catch (error) {
+            console.log('Pair code error:', error?.message || error);
+          }
+        }, 3000);
+      }
     }
 
+    sock.ev.on('creds.update', saveCreds);
+
     sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
-
-      if (connection === 'connecting') {
-        console.log('SACHI-M connecting...');
-      }
-
       if (connection === 'open') {
-        console.log('SACHI-M connected successfully.');
-        starting = false;
+        isStarting = false;
+        console.log('SACHI-M BOT CONNECTED ✅');
       }
 
       if (connection === 'close') {
-        starting = false;
-
-        const statusCode =
-          lastDisconnect?.error?.output?.statusCode;
-
+        isStarting = false;
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
         if (statusCode === DisconnectReason.loggedOut) {
-          console.error(
-            'WhatsApp session logged out. Remove the old session and pair again.'
-          );
+          console.log('WhatsApp logged out. Remove the session folder and pair again.');
           return;
         }
-
         if (!reconnectTimer) {
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
-            startBot().catch(err =>
-              console.error('Reconnect error:', err)
-            );
+            start().catch(error => console.log('Reconnect error:', error));
           }, 5000);
         }
       }
     });
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-
       if (type !== 'notify') return;
 
-      for (const message of messages) {
+      for (const m of messages) {
         try {
-          if (!message.message || message.key?.fromMe) continue;
+          if (!m.message || !m.key?.remoteJid || m.key.remoteJid === 'status@broadcast') continue;
 
-          const chat = message.key.remoteJid;
+          const from = m.key.remoteJid;
+          const sender = m.key.participant || m.key.remoteJid;
+          const ownerMessage = isOwner(sender);
+          const msgId = m.key.id;
+          const rawContent = m.message;
+          const content = getMessageContent(rawContent);
+          let text = getText(rawContent);
 
-          if (!chat || chat === 'status@broadcast') continue;
-
-          const text = getMessageText(message.message).trim();
-
-          if (!text.startsWith(config.prefix)) continue;
-          if (!isOwnerMessage(message)) continue;
-
-          const [command, ...args] =
-            text.slice(config.prefix.length).trim().split(/\s+/);
-
-          const cmd = (command || '').toLowerCase();
-
-          const reply = (body) =>
-            sock.sendMessage(
-              chat,
-              { text: body },
-              { quoted: message }
-            );
-
-          switch (cmd) {
-
-            case 'menu':
-            case 'help':
-
-              await reply(
-                `╭━━〔 *SACHI-M BOT* 〕━━╮\n` +
-                `┃\n` +
-                `┃  ${config.prefix}menu  - Commands\n` +
-                `┃  ${config.prefix}ping  - Check response\n` +
-                `┃  ${config.prefix}alive - Bot status\n` +
-                `┃  ${config.prefix}owner - Owner info\n` +
-                `┃\n╰━━━━━━━━━━━━━━━━━━╯\n` +
-                `Owner-only control menu`
-              );
-
-              break;
-
-            case 'ping':
-
-              await reply('Pong! SACHI-M is responding.');
-
-              break;
-
-            case 'alive':
-
-              await reply('SACHI-M bot is alive now ✅');
-
-              break;
-
-            case 'owner':
-
-              await reply(
-                `Owner: ${config.ownerNumber || 'Not configured'}`
-              );
-
-              break;
-
-            default:
-
-              await reply(
-                `Unknown command. Type ${config.prefix}menu`
-              );
+          // REACTION AUTO SAVE
+          const reaction = content.reactionMessage || rawContent.reactionMessage;
+          if (reaction && ownerMessage) {
+            const target = msgCache[reaction.key?.id];
+            if (target?.mediaBuffer && config.ownerJid) {
+              await sendSavedMedia(sock, config.ownerJid, target,
+                `❤️ REACT SAVE\nFrom: ${target.sender}\nTime: ${target.time}\nReact: ${reaction.text || '❤️'}`);
+              await sock.sendMessage(from, { text: '✅ React ekata save kara owner inbox ekata!' }, { quoted: m });
+            } else if (target && config.ownerJid) {
+              await sock.sendMessage(config.ownerJid, { text: `❤️ REACT SAVE - Text:\n${target.text || '(no text)'}` });
+            } else {
+              await sock.sendMessage(from, { text: '❌ E msg eka bot cache eke naha. Bot online thiyeddi message eka receive wela thiyenna one.' }, { quoted: m });
+            }
+            continue;
           }
 
+          // SAVE MESSAGES FOR ANTIDELETE / ANTIEDIT / VV
+          const isViewOnce = Boolean(
+            rawContent.viewOnceMessage || rawContent.viewOnceMessageV2 ||
+            rawContent.viewOnceMessageV2Extension || content.viewOnceMessage ||
+            content.viewOnceMessageV2 || content.viewOnceMessageV2Extension
+          );
+          const mediaType = getMediaType(rawContent);
+          let mediaBuffer = null;
+
+          if (mediaType || isViewOnce) {
+            try {
+              mediaBuffer = await downloadMediaMessage(m, 'buffer', {}, {
+                logger: pino({ level: 'silent' }),
+                reuploadRequest: sock.updateMediaMessage,
+              });
+            } catch (error) {
+              console.log('Media cache error:', error?.message || error);
+            }
+          }
+
+          if (text || isViewOnce || mediaType) {
+            rememberMessage(msgId, {
+              text,
+              sender,
+              from,
+              mediaBuffer,
+              mediaType: mediaType || (isViewOnce ? 'image' : null),
+              isViewOnce,
+              time: new Date().toLocaleString(),
+            });
+          }
+
+          // OWNER-ONLY COMMANDS
+          if (!ownerMessage || !text.startsWith(config.prefix)) continue;
+
+          const commandText = text.slice(config.prefix.length).trim();
+          if (!commandText) continue;
+          const args = commandText.split(/\s+/);
+          const cmd = args.shift().toLowerCase();
+          const reply = (txt) => sock.sendMessage(from, { text: txt }, { quoted: m });
+
+          // .vv / .oto / .sv
+          if (cmd === 'vv' || cmd === 'oto' || cmd === 'sv') {
+            const quotedId = m.message?.extendedTextMessage?.contextInfo?.stanzaId;
+            const targetMsg = msgCache[quotedId];
+            if (!targetMsg) {
+              await reply('ViewOnce msg ekakata reply karala .vv gahanna. Kalin e msg eka bot ta receive wela thiyenna one. ❌');
+              continue;
+            }
+            if (!config.ownerJid) {
+              await reply('OWNER_NUMBER set karala naha. Railway Variables check karanna.');
+              continue;
+            }
+            if (targetMsg.mediaBuffer) {
+              await sendSavedMedia(sock, config.ownerJid, targetMsg,
+                `✅ ViewOnce Saved\nFrom: ${targetMsg.sender}\nTime: ${targetMsg.time}`);
+              await reply('✅ Owner inbox ekata save kara!');
+            } else {
+              await sock.sendMessage(config.ownerJid, { text: `✅ ViewOnce Text Saved:\n${targetMsg.text || '(no text)'}` });
+              await reply('✅ Save kara!');
+            }
+            continue;
+          }
+
+          if (cmd === 'antidelete') {
+            config.antidelete = args[0]?.toLowerCase() !== 'off';
+            await reply(`Antidelete ${config.antidelete ? 'ON ✅' : 'OFF ❌'}`);
+            continue;
+          }
+
+          if (cmd === 'antiedit') {
+            config.antiedit = args[0]?.toLowerCase() !== 'off';
+            await reply(`Antiedit ${config.antiedit ? 'ON ✅' : 'OFF ❌'}`);
+            continue;
+          }
+
+          if (cmd === 'menu' || cmd === 'help') {
+            await reply(
+              `*PRIVATE BOT MENU*\n\n` +
+              `❤️ Photo ekata react karama auto save wenawa\n` +
+              `.vv - view once save karanna (reply karala)\n` +
+              `.oto - view once owner ta yawanna\n` +
+              `.sv - saved message owner ta yawanna\n` +
+              `.antidelete on/off\n` +
+              `.antiedit on/off\n` +
+              `.menu`
+            );
+            continue;
+          }
         } catch (error) {
-          console.error('Message handler error:', error);
+          console.log('Message handler error:', error?.message || error);
         }
       }
     });
 
+    // ANTIDELETE
+    sock.ev.on('messages.delete', async (deleted) => {
+      if (!config.antidelete || !config.ownerJid) return;
+      const deletedKeys = Array.isArray(deleted) ? deleted : (deleted?.keys || []);
+      for (const del of deletedKeys) {
+        const old = msgCache[del.id];
+        if (!old) continue;
+        const txt = `🚨 *ANTIDELETE*\n\nDelete kare: @${digits(old.sender)}\nTime: ${old.time}\nMsg: ${old.text || '(media msg)'}`;
+        await sock.sendMessage(config.ownerJid, { text: txt, mentions: [old.sender] });
+        if (old.mediaBuffer) {
+          await sendSavedMedia(sock, config.ownerJid, old, 'Delete karapu media eka 👆');
+        }
+      }
+    });
+
+    // ANTIEDIT
+    sock.ev.on('messages.update', async (updates) => {
+      if (!config.antiedit || !config.ownerJid) return;
+      for (const update of updates) {
+        const edited = update.update?.editedMessage ||
+          update.update?.message?.protocolMessage?.editedMessage ||
+          update.update?.message?.editedMessage;
+        if (!edited) continue;
+        const old = msgCache[update.key?.id];
+        if (!old) continue;
+        const newText = getText(edited) || '(media / empty message)';
+        await sock.sendMessage(config.ownerJid, {
+          text: `✏️ *ANTIEDIT*\n\nEdit kare: @${digits(old.sender)}\n\nKalin Msg: ${old.text || '(media msg)'}\nAluth Msg: ${newText}`,
+          mentions: [old.sender],
+        });
+      }
+    });
+
   } catch (error) {
-
-    starting = false;
-
-    console.error('Bot startup failed:', error);
-
+    isStarting = false;
+    console.log('Bot startup error:', error?.stack || error);
     if (!reconnectTimer) {
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
-
-        startBot().catch(err =>
-          console.error('Restart error:', err)
-        );
-
+        start().catch(err => console.log('Restart error:', err));
       }, 10000);
     }
   }
 }
 
-console.log(`Starting ${config.botName}...`);
-
-startBot().catch(error =>
-  console.error('Fatal startup error:', error)
-);
+console.log('Starting SACHI-M...');
+start().catch(error => console.log('Fatal error:', error));
