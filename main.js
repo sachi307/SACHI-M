@@ -1,29 +1,24 @@
 'use strict';
 
-const {
-  default: makeWASocket,
+import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
   downloadMediaMessage,
-  fetchLatestBaileysVersion,
-} = require('@whiskeysockets/baileys');
-const pino = require('pino');
-const fs = require('fs');
+  fetchLatestBaileysVersion
+} from '@whiskeysockets/baileys';
+import pino from 'pino';
+import fs from 'fs';
 
-// Keep the original SACHI-M features. Read settings from environment so the
-// bot can still start even if the old config.js file is missing.
-const ownerNumber = String(process.env.OWNER_NUMBER || process.env.ownerNumber || '')
-  .replace(/\D/g, '');
+const ownerNumber = String(process.env.OWNER_NUMBER || '').replace(/\D/g, '');
 const config = {
   ownerNumber,
   ownerJid: ownerNumber ? `${ownerNumber}@s.whatsapp.net` : '',
-  prefix: process.env.PREFIX || process.env.prefix || '.',
+  prefix: process.env.PREFIX || '.',
   antidelete: true,
   antiedit: true,
   authDir: process.env.AUTH_DIR || './session',
 };
 
-// Original message cache used by reaction-save, VV/OTO/SV, antidelete and antiedit.
 const msgCache = Object.create(null);
 const MAX_CACHE = 1000;
 let reconnectTimer = null;
@@ -107,14 +102,13 @@ async function start() {
 
     if (!state.creds.registered) {
       if (!config.ownerNumber) {
-        console.log('ERROR: Set OWNER_NUMBER in Railway Variables (country code included, digits only).');
+        console.log('ERROR: Set OWNER_NUMBER in Railway Variables');
       } else {
         setTimeout(async () => {
           try {
             const code = await sock.requestPairingCode(config.ownerNumber);
             console.log('===========================');
             console.log('SACHI-M PAIR CODE:', code);
-            console.log('WhatsApp > Linked Devices > Link with phone number');
             console.log('===========================');
           } catch (error) {
             console.log('Pair code error:', error?.message || error);
@@ -130,12 +124,11 @@ async function start() {
         isStarting = false;
         console.log('SACHI-M BOT CONNECTED ✅');
       }
-
       if (connection === 'close') {
         isStarting = false;
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         if (statusCode === DisconnectReason.loggedOut) {
-          console.log('WhatsApp logged out. Remove the session folder and pair again.');
+          console.log('Logged out. Remove session and pair again.');
           return;
         }
         if (!reconnectTimer) {
@@ -149,11 +142,10 @@ async function start() {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return;
-
       for (const m of messages) {
         try {
-          if (!m.message || !m.key?.remoteJid || m.key.remoteJid === 'status@broadcast') continue;
-
+          if (!m.message || !m.key?.remoteJid) continue;
+          // status eka skip karanne na - sv walata one
           const from = m.key.remoteJid;
           const sender = m.key.participant || m.key.remoteJid;
           const ownerMessage = isOwner(sender);
@@ -162,28 +154,22 @@ async function start() {
           const content = getMessageContent(rawContent);
           let text = getText(rawContent);
 
-          // REACTION AUTO SAVE
-          const reaction = content.reactionMessage || rawContent.reactionMessage;
+          // REACTION AUTO SAVE - FIXED
+          const reaction = rawContent.reactionMessage || rawContent.ephemeralMessage?.message?.reactionMessage || content.reactionMessage;
           if (reaction && ownerMessage) {
             const target = msgCache[reaction.key?.id];
             if (target?.mediaBuffer && config.ownerJid) {
-              await sendSavedMedia(sock, config.ownerJid, target,
-                `❤️ REACT SAVE\nFrom: ${target.sender}\nTime: ${target.time}\nReact: ${reaction.text || '❤️'}`);
+              await sendSavedMedia(sock, config.ownerJid, target, `❤️ REACT SAVE\nFrom: ${target.sender}\nTime: ${target.time}\nReact: ${reaction.text || '❤️'}`);
               await sock.sendMessage(from, { text: '✅ React ekata save kara owner inbox ekata!' }, { quoted: m });
             } else if (target && config.ownerJid) {
               await sock.sendMessage(config.ownerJid, { text: `❤️ REACT SAVE - Text:\n${target.text || '(no text)'}` });
             } else {
-              await sock.sendMessage(from, { text: '❌ E msg eka bot cache eke naha. Bot online thiyeddi message eka receive wela thiyenna one.' }, { quoted: m });
+              await sock.sendMessage(from, { text: '❌ E msg eka cache eke naha.' }, { quoted: m });
             }
             continue;
           }
 
-          // SAVE MESSAGES FOR ANTIDELETE / ANTIEDIT / VV
-          const isViewOnce = Boolean(
-            rawContent.viewOnceMessage || rawContent.viewOnceMessageV2 ||
-            rawContent.viewOnceMessageV2Extension || content.viewOnceMessage ||
-            content.viewOnceMessageV2 || content.viewOnceMessageV2Extension
-          );
+          const isViewOnce = Boolean(rawContent.viewOnceMessage || rawContent.viewOnceMessageV2 || rawContent.viewOnceMessageV2Extension);
           const mediaType = getMediaType(rawContent);
           let mediaBuffer = null;
 
@@ -200,40 +186,31 @@ async function start() {
 
           if (text || isViewOnce || mediaType) {
             rememberMessage(msgId, {
-              text,
-              sender,
-              from,
-              mediaBuffer,
+              text, sender, from, mediaBuffer,
               mediaType: mediaType || (isViewOnce ? 'image' : null),
-              isViewOnce,
-              time: new Date().toLocaleString(),
+              isViewOnce, time: new Date().toLocaleString(),
             });
           }
 
-          // OWNER-ONLY COMMANDS
-          if (!ownerMessage || !text.startsWith(config.prefix)) continue;
+          // STATUS AUTO SAVE
+          if (from === 'status@broadcast' && mediaBuffer && config.ownerJid) {
+            await sendSavedMedia(sock, config.ownerJid, { mediaBuffer, mediaType }, `📸 STATUS SAVE\nFrom: ${sender}`);
+            continue;
+          }
 
+          if (!ownerMessage || !text.startsWith(config.prefix)) continue;
           const commandText = text.slice(config.prefix.length).trim();
           if (!commandText) continue;
           const args = commandText.split(/\s+/);
           const cmd = args.shift().toLowerCase();
           const reply = (txt) => sock.sendMessage(from, { text: txt }, { quoted: m });
 
-          // .vv / .oto / .sv
           if (cmd === 'vv' || cmd === 'oto' || cmd === 'sv') {
             const quotedId = m.message?.extendedTextMessage?.contextInfo?.stanzaId;
             const targetMsg = msgCache[quotedId];
-            if (!targetMsg) {
-              await reply('ViewOnce msg ekakata reply karala .vv gahanna. Kalin e msg eka bot ta receive wela thiyenna one. ❌');
-              continue;
-            }
-            if (!config.ownerJid) {
-              await reply('OWNER_NUMBER set karala naha. Railway Variables check karanna.');
-              continue;
-            }
+            if (!targetMsg) { await reply('ViewOnce msg ekakata reply karala .vv gahanna ❌'); continue; }
             if (targetMsg.mediaBuffer) {
-              await sendSavedMedia(sock, config.ownerJid, targetMsg,
-                `✅ ViewOnce Saved\nFrom: ${targetMsg.sender}\nTime: ${targetMsg.time}`);
+              await sendSavedMedia(sock, config.ownerJid, targetMsg, `✅ ViewOnce Saved\nFrom: ${targetMsg.sender}\nTime: ${targetMsg.time}`);
               await reply('✅ Owner inbox ekata save kara!');
             } else {
               await sock.sendMessage(config.ownerJid, { text: `✅ ViewOnce Text Saved:\n${targetMsg.text || '(no text)'}` });
@@ -247,24 +224,13 @@ async function start() {
             await reply(`Antidelete ${config.antidelete ? 'ON ✅' : 'OFF ❌'}`);
             continue;
           }
-
           if (cmd === 'antiedit') {
             config.antiedit = args[0]?.toLowerCase() !== 'off';
             await reply(`Antiedit ${config.antiedit ? 'ON ✅' : 'OFF ❌'}`);
             continue;
           }
-
           if (cmd === 'menu' || cmd === 'help') {
-            await reply(
-              `*PRIVATE BOT MENU*\n\n` +
-              `❤️ Photo ekata react karama auto save wenawa\n` +
-              `.vv - view once save karanna (reply karala)\n` +
-              `.oto - view once owner ta yawanna\n` +
-              `.sv - saved message owner ta yawanna\n` +
-              `.antidelete on/off\n` +
-              `.antiedit on/off\n` +
-              `.menu`
-            );
+            await reply(`*SACHI-M MENU*\n\n❤️ Photo ekata react karama auto save\n.vv - view once save (reply karala)\n.oto - view once owner ta\n.sv - status save\n.antidelete on/off\n.antiedit on/off\n.menu`);
             continue;
           }
         } catch (error) {
@@ -273,7 +239,6 @@ async function start() {
       }
     });
 
-    // ANTIDELETE
     sock.ev.on('messages.delete', async (deleted) => {
       if (!config.antidelete || !config.ownerJid) return;
       const deletedKeys = Array.isArray(deleted) ? deleted : (deleted?.keys || []);
@@ -282,23 +247,18 @@ async function start() {
         if (!old) continue;
         const txt = `🚨 *ANTIDELETE*\n\nDelete kare: @${digits(old.sender)}\nTime: ${old.time}\nMsg: ${old.text || '(media msg)'}`;
         await sock.sendMessage(config.ownerJid, { text: txt, mentions: [old.sender] });
-        if (old.mediaBuffer) {
-          await sendSavedMedia(sock, config.ownerJid, old, 'Delete karapu media eka 👆');
-        }
+        if (old.mediaBuffer) await sendSavedMedia(sock, config.ownerJid, old, 'Delete karapu media eka 👆');
       }
     });
 
-    // ANTIEDIT
     sock.ev.on('messages.update', async (updates) => {
       if (!config.antiedit || !config.ownerJid) return;
       for (const update of updates) {
-        const edited = update.update?.editedMessage ||
-          update.update?.message?.protocolMessage?.editedMessage ||
-          update.update?.message?.editedMessage;
+        const edited = update.update?.editedMessage || update.update?.message?.protocolMessage?.editedMessage || update.update?.message?.editedMessage;
         if (!edited) continue;
         const old = msgCache[update.key?.id];
         if (!old) continue;
-        const newText = getText(edited) || '(media / empty message)';
+        const newText = getText(edited) || '(media)';
         await sock.sendMessage(config.ownerJid, {
           text: `✏️ *ANTIEDIT*\n\nEdit kare: @${digits(old.sender)}\n\nKalin Msg: ${old.text || '(media msg)'}\nAluth Msg: ${newText}`,
           mentions: [old.sender],
